@@ -23,8 +23,10 @@ import sounddevice as sd
 APP_TITLE = "WASAPI Audio Mirror"
 NO_SECOND_TARGET = "None (Single Mirror)"
 RING_BUFFER_SECONDS = 2.0
-JITTER_SLACK_MS = 60.0
+MIN_JITTER_CUSHION_MS = 35.0
+JITTER_SLACK_MS = 120.0
 REPRIME_THRESHOLD_MS = 40.0
+FADE_MS = 5.0
 POLL_INTERVAL_MS = 250
 SILENCE_HINT_SECONDS = 2.5
 SIGNAL_RMS_THRESHOLD = 1e-4
@@ -32,7 +34,7 @@ SIGNAL_RMS_THRESHOLD = 1e-4
 
 def _is_handsfree_name(name: str) -> bool:
     lower = name.lower()
-    return "hands-free" in lower or "ag audio" in lower or "hfp" in lower
+    return "hands-free" in lower or "ag audio" in lower or "hfp" in lower or "headset" in lower
 
 
 @dataclass(frozen=True)
@@ -61,53 +63,73 @@ class OutputDevice:
     label: str
 
 
-class LinearResampler:
-    """Stateful streaming linear resampler for real-time audio chunks."""
+class CubicResampler:
+    """Stateful 4-tap Catmull-Rom streaming resampler for clear real-time audio."""
 
     def __init__(self, src_rate: int, dst_rate: int, channels: int) -> None:
         self.src_rate = src_rate
         self.dst_rate = dst_rate
         self.channels = channels
         self._ratio = src_rate / float(dst_rate)
-        self._phase = 0.0
-        self._last_frame: np.ndarray | None = None
+        self._pos = 1.0
+        self._tail: np.ndarray | None = None
 
     def process(self, audio: np.ndarray) -> np.ndarray:
         """Resample an audio chunk of shape (N, channels) to dst_rate."""
         if self.src_rate == self.dst_rate or audio.shape[0] == 0:
             return audio
 
-        if self._last_frame is not None:
-            extended = np.vstack((self._last_frame, audio))
+        if self._tail is None:
+            # Repeat first sample once so index 1 corresponds to audio[0] with valid left neighbor.
+            buf = np.vstack((audio[0:1], audio))
+            self._pos = 1.0
         else:
-            extended = audio
+            buf = np.vstack((self._tail, audio))
 
-        self._last_frame = audio[-1:, :].copy()
-        n_ext = extended.shape[0]
-        if n_ext < 2:
+        n_buf = buf.shape[0]
+        end_limit = float(n_buf - 2)
+        if n_buf < 4 or self._pos >= end_limit:
+            self._tail = buf.copy()
             return np.empty((0, self.channels), dtype=np.float32)
 
-        start = self._phase
-        end_limit = float(n_ext - 1)
-        if start > end_limit:
-            self._phase = start - end_limit
+        n_est = int(np.ceil((end_limit - self._pos) / self._ratio))
+        if n_est <= 0:
+            self._tail = buf.copy()
             return np.empty((0, self.channels), dtype=np.float32)
 
-        n_out = int(np.floor((end_limit - start) / self._ratio)) + 1
-        positions = start + np.arange(n_out, dtype=np.float64) * self._ratio
+        positions = self._pos + np.arange(n_est, dtype=np.float64) * self._ratio
+        positions = positions[positions < end_limit]
+        n_out = positions.shape[0]
+        if n_out == 0:
+            self._tail = buf.copy()
+            return np.empty((0, self.channels), dtype=np.float32)
 
-        next_pos = start + n_out * self._ratio
-        self._phase = next_pos - end_limit
+        next_pos = self._pos + n_out * self._ratio
+        drop = max(0, min(int(np.floor(next_pos)) - 1, n_buf - 1))
+        self._tail = buf[drop:].copy()
+        self._pos = next_pos - drop
 
-        idx0 = np.floor(positions).astype(np.int64)
-        idx1 = np.minimum(idx0 + 1, n_ext - 1)
-        frac = (positions - idx0).astype(np.float32)[:, np.newaxis]
+        idx1 = np.floor(positions).astype(np.int64)
+        f = (positions - idx1).astype(np.float32)[:, np.newaxis]
+        f2 = f * f
+        f3 = f2 * f
 
-        return (1.0 - frac) * extended[idx0] + frac * extended[idx1]
+        p0 = buf[idx1 - 1]
+        p1 = buf[idx1]
+        p2 = buf[idx1 + 1]
+        p3 = buf[idx1 + 2]
+
+        out = 0.5 * (
+            (2.0 * p1)
+            + (-p0 + p2) * f
+            + (2.0 * p0 - 5.0 * p1 + 4.0 * p2 - p3) * f2
+            + (-p0 + 3.0 * p1 - 3.0 * p2 + p3) * f3
+        )
+        return out.astype(np.float32, copy=False)
 
 
 class DelayRingBuffer:
-    """Thread-safe circular float32 audio buffer with dynamic delay target."""
+    """Thread-safe circular float32 audio buffer with jitter cushion and click-free fades."""
 
     def __init__(self, sample_rate: int, channels: int, capacity_seconds: float = RING_BUFFER_SECONDS) -> None:
         self.sample_rate = sample_rate
@@ -118,9 +140,12 @@ class DelayRingBuffer:
         self._read_pos = 0
         self._buffered = 0
         self._target_delay_frames = 0
+        self._min_cushion_frames = int((MIN_JITTER_CUSHION_MS / 1000.0) * sample_rate)
         self._jitter_slack_frames = int((JITTER_SLACK_MS / 1000.0) * sample_rate)
         self._reprime_threshold_frames = int((REPRIME_THRESHOLD_MS / 1000.0) * sample_rate)
-        self._is_primed = True
+        self._fade_frames = max(16, int((FADE_MS / 1000.0) * sample_rate))
+        self._is_primed = False
+        self._need_fade_in = True
         self._lock = threading.Lock()
 
     def set_delay_ms(self, delay_ms: float) -> None:
@@ -129,10 +154,10 @@ class DelayRingBuffer:
         new_target = int((clamped_ms / 1000.0) * self.sample_rate)
         with self._lock:
             self._target_delay_frames = new_target
-            if new_target == 0:
-                self._is_primed = True
-            elif self._is_primed and (new_target - self._buffered) > self._reprime_threshold_frames:
+            effective_target = max(new_target, self._min_cushion_frames)
+            if self._is_primed and (effective_target - self._buffered) > self._reprime_threshold_frames:
                 self._is_primed = False
+                self._need_fade_in = True
 
     def write(self, frames: np.ndarray) -> None:
         """Append frames of shape (N, channels) into the circular buffer."""
@@ -163,45 +188,79 @@ class DelayRingBuffer:
             self._write_pos = (self._write_pos + n) % self.capacity
             self._buffered += n
 
+    def _copy_from_ring(self, start_pos: int, count: int) -> np.ndarray:
+        out = np.empty((count, self.channels), dtype=np.float32)
+        first = min(count, self.capacity - start_pos)
+        out[:first] = self._buf[start_pos : start_pos + first]
+        rem = count - first
+        if rem > 0:
+            out[first:] = self._buf[:rem]
+        return out
+
     def read_into(self, outdata: np.ndarray) -> None:
-        """Fill outdata (frames, channels) respecting the configured delay."""
+        """Fill outdata (frames, channels) smoothly, preventing mid-block zero dropouts."""
         needed = outdata.shape[0]
         with self._lock:
-            target = self._target_delay_frames
+            # Always keep enough cushion to cover a full output callback block plus jitter.
+            effective_target = max(self._target_delay_frames, self._min_cushion_frames, needed)
+            max_allowed = effective_target + self._jitter_slack_frames
 
-            max_allowed = target + self._jitter_slack_frames
             if self._buffered > max_allowed:
-                excess = self._buffered - target
+                excess = self._buffered - effective_target
+                fade = min(self._fade_frames, excess, self._buffered - excess)
+                old_tail = self._copy_from_ring(self._read_pos, fade) if fade > 0 else None
                 self._read_pos = (self._read_pos + excess) % self.capacity
                 self._buffered -= excess
+                if old_tail is not None and self._buffered >= fade:
+                    new_head = self._copy_from_ring(self._read_pos, fade)
+                    w = np.linspace(0.0, 1.0, fade, dtype=np.float32)[:, np.newaxis]
+                    blended = (1.0 - w) * old_tail + w * new_head
+                    first = min(fade, self.capacity - self._read_pos)
+                    self._buf[self._read_pos : self._read_pos + first] = blended[:first]
+                    rem = fade - first
+                    if rem > 0:
+                        self._buf[:rem] = blended[first:]
 
             if not self._is_primed:
-                if self._buffered >= target:
+                if self._buffered >= effective_target:
                     self._is_primed = True
                 else:
                     outdata.fill(0.0)
                     return
 
-            if self._buffered == 0:
-                if target > 0:
-                    self._is_primed = False
-                outdata.fill(0.0)
+            if self._buffered < needed:
+                # Smoothly fade out remaining frames and re-prime instead of hard cutting mid-block.
+                to_read = self._buffered
+                if to_read > 0:
+                    first = min(to_read, self.capacity - self._read_pos)
+                    outdata[:first] = self._buf[self._read_pos : self._read_pos + first]
+                    rem = to_read - first
+                    if rem > 0:
+                        outdata[first:to_read] = self._buf[:rem]
+                    fade = min(self._fade_frames, to_read)
+                    outdata[to_read - fade : to_read] *= np.linspace(1.0, 0.0, fade, dtype=np.float32)[:, np.newaxis]
+                    outdata[to_read:].fill(0.0)
+                    self._read_pos = (self._read_pos + to_read) % self.capacity
+                    self._buffered = 0
+                else:
+                    outdata.fill(0.0)
+                self._is_primed = False
+                self._need_fade_in = True
                 return
 
-            to_read = min(needed, self._buffered)
-            first = min(to_read, self.capacity - self._read_pos)
+            first = min(needed, self.capacity - self._read_pos)
             outdata[:first] = self._buf[self._read_pos : self._read_pos + first]
-            rem = to_read - first
+            rem = needed - first
             if rem > 0:
-                outdata[first:to_read] = self._buf[:rem]
+                outdata[first:] = self._buf[:rem]
 
-            if to_read < needed:
-                outdata[to_read:].fill(0.0)
-                if target > 0:
-                    self._is_primed = False
+            if self._need_fade_in:
+                fade = min(self._fade_frames, needed)
+                outdata[:fade] *= np.linspace(0.0, 1.0, fade, dtype=np.float32)[:, np.newaxis]
+                self._need_fade_in = False
 
-            self._read_pos = (self._read_pos + to_read) % self.capacity
-            self._buffered -= to_read
+            self._read_pos = (self._read_pos + needed) % self.capacity
+            self._buffered -= needed
 
 
 def _convert_channels(audio: np.ndarray, dst_channels: int) -> np.ndarray:
@@ -267,7 +326,8 @@ def enumerate_audio_devices() -> tuple[list[SourceDevice], list[OutputDevice]]:
                     clean.lower() == default_out_name.lower()
                     or default_out_name.lower() in clean.lower()
                 )
-                is_hfp = _is_handsfree_name(raw_name)
+                rate = max(8000, int(round(float(dev["defaultSampleRate"]))))
+                is_hfp = _is_handsfree_name(raw_name) or rate <= 16000
                 raw_sources.append((dev, is_default, is_hfp))
     finally:
         pa.terminate()
@@ -322,7 +382,8 @@ def enumerate_audio_devices() -> tuple[list[SourceDevice], list[OutputDevice]]:
             continue
         api_name = str(hostapis[api_idx]["name"])
         dev_name = str(dev["name"]).strip()
-        raw_outputs.append((idx, dev, api_name, _is_handsfree_name(dev_name)))
+        rate = max(8000, int(round(float(dev["default_samplerate"]))))
+        raw_outputs.append((idx, dev, api_name, _is_handsfree_name(dev_name) or rate <= 16000))
 
     # Fallback to all output devices if no WASAPI output endpoints were reported.
     if not raw_outputs:
@@ -331,7 +392,8 @@ def enumerate_audio_devices() -> tuple[list[SourceDevice], list[OutputDevice]]:
                 continue
             api_name = str(hostapis[int(dev["hostapi"])]["name"])
             dev_name = str(dev["name"]).strip()
-            raw_outputs.append((idx, dev, api_name, _is_handsfree_name(dev_name)))
+            rate = max(8000, int(round(float(dev["default_samplerate"]))))
+            raw_outputs.append((idx, dev, api_name, _is_handsfree_name(dev_name) or rate <= 16000))
 
     # Sort Stereo devices ahead of Hands-Free AG Audio devices.
     raw_outputs.sort(key=lambda item: (item[3], str(item[1]["name"]).lower()))
@@ -386,7 +448,7 @@ class _OutputSlot:
 
         self.ring = DelayRingBuffer(sample_rate=self.actual_rate, channels=self.actual_channels)
         self.ring.set_delay_ms(self._delay_ms)
-        self.resampler = LinearResampler(src_rate=src_rate, dst_rate=self.actual_rate, channels=self.actual_channels)
+        self.resampler = CubicResampler(src_rate=src_rate, dst_rate=self.actual_rate, channels=self.actual_channels)
         self.stream: sd.OutputStream | None = None
 
     def set_volume(self, volume: float) -> None:
@@ -428,7 +490,7 @@ class _OutputSlot:
                 if rate != self.ring.sample_rate or channels != self.ring.channels:
                     self.ring = DelayRingBuffer(sample_rate=rate, channels=channels)
                     self.ring.set_delay_ms(self._delay_ms)
-                    self.resampler = LinearResampler(src_rate=self.src_rate, dst_rate=rate, channels=channels)
+                    self.resampler = CubicResampler(src_rate=self.src_rate, dst_rate=rate, channels=channels)
 
                 stream.start()
                 self.stream = stream
@@ -443,16 +505,18 @@ class _OutputSlot:
 
         raise RuntimeError(f"Could not open '{self.target.name}': {last_exc}")
 
-    def _build_candidates(self) -> list[tuple[int, int, int, str, bool, str]]:
-        candidates: list[tuple[int, int, int, str, bool, str]] = []
+    def _build_candidates(self) -> list[tuple[int, int, int, str, bool, float | str]]:
+        candidates: list[tuple[int, int, int, str, bool, float | str]] = []
         is_wasapi = "WASAPI" in self.target.hostapi_name.upper()
 
         if is_wasapi:
-            # Bluetooth A2DP devices work most reliably on WASAPI with auto_convert + high latency + blocksize=0.
-            candidates.append((self.target.index, self.target.sample_rate, self.target.channels, self.target.hostapi_name, True, "high"))
+            # Target 40-60 ms buffer on WASAPI so Bluetooth A2DP stays smooth without huge callback bursts.
+            candidates.append((self.target.index, self.target.sample_rate, self.target.channels, self.target.hostapi_name, True, 0.04))
+            candidates.append((self.target.index, self.target.sample_rate, self.target.channels, self.target.hostapi_name, True, 0.06))
+            candidates.append((self.target.index, self.target.sample_rate, self.target.channels, self.target.hostapi_name, False, 0.06))
             candidates.append((self.target.index, self.target.sample_rate, self.target.channels, self.target.hostapi_name, False, "high"))
-            candidates.append((self.target.index, self.target.sample_rate, self.target.channels, self.target.hostapi_name, False, "low"))
         else:
+            candidates.append((self.target.index, self.target.sample_rate, self.target.channels, self.target.hostapi_name, False, 0.06))
             candidates.append((self.target.index, self.target.sample_rate, self.target.channels, self.target.hostapi_name, False, "high"))
 
         # Add DirectSound / MME fallbacks for the same physical endpoint in case WASAPI refuses a second BT stream.
@@ -475,6 +539,7 @@ class _OutputSlot:
         # Prefer DirectSound before MME.
         fallback_matches.sort(key=lambda item: (0 if "directsound" in item[3].lower() else 1))
         for idx, rate, ch, api_name in fallback_matches:
+            candidates.append((idx, rate, ch, api_name, False, 0.06))
             candidates.append((idx, rate, ch, api_name, False, "high"))
 
         return candidates
@@ -1132,7 +1197,7 @@ class AudioMirrorApp(ctk.CTk):
             if src_clean == t_clean or src_clean in t_clean or t_clean in src_clean:
                 warnings.append(f"'{t.name}' matches Source (feedback risk)")
         if src.is_handsfree or any(t.is_handsfree for t in targets):
-            warnings.append("Hands-Free profile lowers quality; prefer Stereo Headphones")
+            warnings.append("Hands-Free (8/16 kHz) lowers clarity; choose Stereo Headphones or disable Hands-Free Telephony")
         if not src.is_default:
             warnings.append("Source is not Windows Default output (ensure audio is routed to it)")
 
